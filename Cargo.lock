@@ -1170,6 +1170,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "hickory-resolver",
+ "rand 0.10.4",
  "ratatui",
  "serde",
  "serde_json",
