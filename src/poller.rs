@@ -455,23 +455,36 @@ struct SrvCandidate {
     target: String,
 }
 
-/// Choose the highest-priority (lowest `priority`), then highest-`weight` SRV
-/// target, stripping any trailing `.`.
-fn select_srv_target<'a>(
-    records: impl IntoIterator<Item = &'a SrvCandidate>,
+/// Prefer the lowest priority, then draw proportionally to SRV weight.
+fn select_srv_target(
+    records: &[SrvCandidate],
+    draw: impl FnOnce(u64) -> u64,
 ) -> Option<(String, u16)> {
-    records
-        .into_iter()
-        .filter_map(|rec| {
-            let host = rec.target.trim_end_matches('.');
-            if host.is_empty() || rec.port == 0 {
-                None
-            } else {
-                Some((rec.priority, rec.weight, host.to_string(), rec.port))
+    let valid = |rec: &&SrvCandidate| !rec.target.trim_end_matches('.').is_empty() && rec.port != 0;
+    let priority = records.iter().filter(valid).map(|rec| rec.priority).min()?;
+    let candidates: Vec<_> = records
+        .iter()
+        .filter(valid)
+        .filter(|rec| rec.priority == priority)
+        .collect();
+    let total: u64 = candidates.iter().map(|rec| u64::from(rec.weight)).sum();
+    let selected = if total == 0 {
+        candidates[draw(candidates.len() as u64) as usize]
+    } else {
+        let mut ticket = draw(total);
+        candidates.into_iter().find(|rec| {
+            let weight = u64::from(rec.weight);
+            if ticket < weight {
+                return true;
             }
-        })
-        .min_by(|(p1, w1, _, _), (p2, w2, _, _)| p1.cmp(p2).then_with(|| w2.cmp(w1)))
-        .map(|(_, _, host, port)| (host, port))
+            ticket -= weight;
+            false
+        })?
+    };
+    Some((
+        selected.target.trim_end_matches('.').to_owned(),
+        selected.port,
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -574,7 +587,7 @@ async fn lookup_srv_cached(address: &str, timeout: Duration) -> Option<(String, 
                     _ => None,
                 })
                 .collect();
-            let chosen = select_srv_target(&candidates);
+            let chosen = select_srv_target(&candidates, |upper| rand::random_range(0..upper));
             let mut cache = srv_cache().lock().unwrap_or_else(|e| e.into_inner());
             cache.insert(key, chosen.clone(), Instant::now());
             chosen
@@ -663,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn select_srv_target_picks_lowest_priority_then_highest_weight_and_strips_dot() {
+    fn select_srv_target_samples_within_lowest_priority_and_strips_dot() {
         let candidates = [
             SrvCandidate {
                 priority: 20,
@@ -698,17 +711,24 @@ mod tests {
         ];
 
         assert_eq!(
-            select_srv_target(&candidates),
+            select_srv_target(&candidates, |_| 5),
             Some(("winner.example.com".to_string(), 25567))
         );
-        assert_eq!(select_srv_target(&[]), None);
         assert_eq!(
-            select_srv_target(&[SrvCandidate {
-                priority: 0,
-                weight: 0,
-                port: 25565,
-                target: ".".to_string(),
-            }]),
+            select_srv_target(&candidates, |_| 0),
+            Some(("low-weight.example.com".to_string(), 25566))
+        );
+        assert_eq!(select_srv_target(&[], |_| 0), None);
+        assert_eq!(
+            select_srv_target(
+                &[SrvCandidate {
+                    priority: 0,
+                    weight: 0,
+                    port: 25565,
+                    target: ".".to_string(),
+                }],
+                |_| 0
+            ),
             None
         );
     }
