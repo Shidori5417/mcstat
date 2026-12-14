@@ -14,6 +14,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use clap::{Parser, value_parser};
 use ratatui::text::Span;
+use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::POLL_RETRIES;
@@ -80,6 +81,10 @@ pub struct Cli {
     #[arg(long)]
     pub once: bool,
 
+    /// Format `--once` output as JSON instead of a plain-text table
+    #[arg(long, requires = "once")]
+    pub json: bool,
+
     /// Print the config file path that would be used, then exit
     #[arg(long)]
     pub print_config_path: bool,
@@ -115,21 +120,31 @@ impl Cli {
 }
 
 /// `--once`: query every configured server concurrently, print one aligned
-/// table to stdout and return whether every server answered as online.
-pub async fn run_once(servers: &[ServerConfig], settings: PollerSettings) -> Result<bool> {
+/// table (or JSON array when `json` is true) to stdout and return whether every
+/// server answered as online.
+pub async fn run_once(
+    servers: &[ServerConfig],
+    settings: PollerSettings,
+    json: bool,
+) -> Result<bool> {
     if servers.is_empty() {
         bail!("no servers configured; add some to the config file first");
     }
 
     let states = collect_once(servers, settings).await?;
-    let rows: Vec<[String; COLUMNS]> = servers
-        .iter()
-        .zip(&states)
-        .map(|(config, state)| table_row(config, state))
-        .collect();
+    let output = if json {
+        render_json(servers, &states)?
+    } else {
+        let rows: Vec<[String; COLUMNS]> = servers
+            .iter()
+            .zip(&states)
+            .map(|(config, state)| table_row(config, state))
+            .collect();
+        render_table(&rows)
+    };
 
     let mut stdout = io::stdout().lock();
-    stdout.write_all(render_table(&rows).as_bytes())?;
+    stdout.write_all(output.as_bytes())?;
     stdout.flush()?;
     Ok(all_online(&states))
 }
@@ -264,6 +279,84 @@ fn display_width(text: &str) -> usize {
     Span::raw(text).width()
 }
 
+#[derive(Debug, Serialize)]
+struct JsonServerRow<'a> {
+    status: &'static str,
+    name: &'a str,
+    address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ping_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    players_online: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    players_max: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protocol_version: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    motd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolved_endpoint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+}
+
+/// Render `--once --json` output as a pretty-printed JSON array.
+fn render_json(servers: &[ServerConfig], states: &[ServerState]) -> Result<String> {
+    let rows: Vec<JsonServerRow<'_>> = servers
+        .iter()
+        .zip(states)
+        .map(|(config, state)| {
+            let address = format_address(config);
+            match state {
+                ServerState::Online(status) => JsonServerRow {
+                    status: "online",
+                    name: &config.name,
+                    address,
+                    ping_ms: Some(status.latency.as_millis()),
+                    players_online: Some(status.players_online),
+                    players_max: Some(status.players_max),
+                    version: Some(&status.version_name),
+                    protocol_version: Some(status.protocol_version),
+                    motd: Some(motd_plain(&status.motd)),
+                    resolved_endpoint: Some(&status.resolved_endpoint),
+                    error: None,
+                },
+                ServerState::Offline { error } => JsonServerRow {
+                    status: "offline",
+                    name: &config.name,
+                    address,
+                    ping_ms: None,
+                    players_online: None,
+                    players_max: None,
+                    version: None,
+                    protocol_version: None,
+                    motd: None,
+                    resolved_endpoint: None,
+                    error: Some(error),
+                },
+                ServerState::Unknown => JsonServerRow {
+                    status: "unknown",
+                    name: &config.name,
+                    address,
+                    ping_ms: None,
+                    players_online: None,
+                    players_max: None,
+                    version: None,
+                    protocol_version: None,
+                    motd: None,
+                    resolved_endpoint: None,
+                    error: None,
+                },
+            }
+        })
+        .collect();
+    let mut out = serde_json::to_string_pretty(&rows)?;
+    out.push('\n');
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener as StdTcpListener;
@@ -365,7 +458,59 @@ mod tests {
         assert_eq!(cli.timeout, None);
         assert_eq!(cli.retries, POLL_RETRIES);
         assert!(!cli.once);
+        assert!(!cli.json);
         assert!(!cli.print_config_path);
+    }
+
+    #[test]
+    fn json_flag_requires_once() {
+        let cli = parse(&["--once", "--json"]).expect("--once --json is valid");
+        assert!(cli.once);
+        assert!(cli.json);
+
+        let err = parse(&["--json"]).expect_err("--json without --once should fail");
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn render_json_serializes_online_and_offline_servers() {
+        let servers = vec![
+            ServerConfig {
+                name: "Hypixel".into(),
+                address: "mc.hypixel.net".into(),
+                port: None,
+            },
+            ServerConfig {
+                name: "DeadBox".into(),
+                address: "offline.example.org".into(),
+                port: Some(25570),
+            },
+        ];
+        let states = vec![
+            ServerState::Online(status("1.21.4", 10, 100, json!("§aWelcome"))),
+            ServerState::Offline {
+                error: "connection refused".into(),
+            },
+        ];
+        let rendered = render_json(&servers, &states).expect("render json");
+        assert!(rendered.ends_with('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(&rendered).expect("valid json");
+        let arr = parsed.as_array().expect("json array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["status"], "online");
+        assert_eq!(arr[0]["name"], "Hypixel");
+        assert_eq!(arr[0]["address"], "mc.hypixel.net");
+        assert_eq!(arr[0]["ping_ms"], 42);
+        assert_eq!(arr[0]["players_online"], 10);
+        assert_eq!(arr[0]["players_max"], 100);
+        assert_eq!(arr[0]["version"], "1.21.4");
+        assert_eq!(arr[0]["motd"], "Welcome");
+        assert!(arr[0].get("error").is_none());
+
+        assert_eq!(arr[1]["status"], "offline");
+        assert_eq!(arr[1]["address"], "offline.example.org:25570");
+        assert_eq!(arr[1]["error"], "connection refused");
+        assert!(arr[1].get("ping_ms").is_none());
     }
 
     #[test]
@@ -402,6 +547,7 @@ mod tests {
         assert_eq!(cli.timeout, Some(8));
         assert_eq!(cli.retries, 0);
         assert!(!cli.once);
+        assert!(!cli.json);
         assert!(!cli.print_config_path);
     }
 
@@ -700,7 +846,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_once_rejects_an_empty_server_list() {
-        let err = run_once(&[], quick_settings())
+        let err = run_once(&[], quick_settings(), false)
             .await
             .expect_err("no servers");
         assert!(err.to_string().contains("no servers configured"), "{err}");

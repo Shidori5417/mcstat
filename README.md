@@ -82,6 +82,7 @@ Options:
   -t, --timeout <SECS>     Timeout of one poll attempt in seconds (overrides the config file for this run)
   -r, --retries <N>        Retries after a failed poll before a server is shown as offline [default: 1]
       --once               Query every server once and print a table, without starting the TUI
+      --json               Format `--once` output as JSON instead of a plain-text table
       --print-config-path  Print the config file path that would be used, then exit
   -h, --help               Print help
   -V, --version            Print version
@@ -95,9 +96,10 @@ Options:
 
 ### `--once` for scripts
 
-`--once` polls all servers concurrently, prints one table and exits. The exit
-status is `0` when every server is online and `1` when any server is offline.
-An empty server list is an error (exit status `1`).
+`--once` polls all servers concurrently, prints one table (or JSON array with
+`--once --json`) and exits. The exit status is `0` when every server is online
+and `1` when any server is offline. An empty server list is an error (exit
+status `1`).
 
 ```text
 $ mcstat --once
@@ -197,7 +199,11 @@ To use a different file, pass `--config /path/to/file.toml`.
   lookup fails or times out, mcstat falls back to `address:25565`.
 
 SRV lookups use the system DNS configuration and fall back to Cloudflare
-(1.1.1.1) when that is unavailable. Results are cached for five minutes.
+(1.1.1.1) when that is unavailable. Each lookup is bounded to a short sub-budget
+of `timeout_secs` (at most one third, capped at 1 second) so a slow DNS server
+still leaves time to connect to `address:25565`. Definitive answers are cached
+for five minutes, and transient lookup failures or timeouts are cached for 30
+seconds.
 
 Each poll attempt is bounded by `timeout_secs`, covering connect, the status
 exchange and the ping. A failed attempt is retried after a short linear backoff
