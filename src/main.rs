@@ -53,7 +53,7 @@ async fn main() -> Result<ExitCode> {
     let settings = cli.poller_settings(&config);
 
     if cli.once {
-        let all_online = run_once(&config.servers, settings).await?;
+        let all_online = run_once(&config.servers, settings, cli.json).await?;
         return Ok(if all_online {
             ExitCode::SUCCESS
         } else {

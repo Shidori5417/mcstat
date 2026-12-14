@@ -34,6 +34,14 @@ use crate::protocol::query_status;
 /// Time-to-live for cached DNS SRV answers (~5 minutes).
 const SRV_CACHE_TTL: Duration = Duration::from_secs(300);
 
+/// Time-to-live for transient DNS SRV failures and timeouts (~30 seconds),
+/// preventing repeated SRV stalls on every poll and retry.
+const SRV_FAILURE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Upper bound on the time spent on a DNS SRV lookup before falling back to
+/// `address:25565`.
+const SRV_MAX_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Maximum entries retained in the SRV cache before pruning expired records.
 const SRV_CACHE_MAX_ENTRIES: usize = 256;
 
@@ -142,24 +150,55 @@ where
     }
 }
 
-/// Production query function: resolves SRV if needed and executes the SLP
-/// exchange within the shared attempt timeout budget.
+/// Compute the SRV lookup sub-budget for one poll attempt so a DNS timeout
+/// still leaves most of `attempt_timeout` for the TCP/SLP exchange.
+fn srv_timeout_budget(attempt_timeout: Duration) -> Duration {
+    (attempt_timeout / 3).min(SRV_MAX_TIMEOUT)
+}
+
+/// Production query function: resolves SRV within a bounded sub-budget and
+/// executes the SLP exchange with the remaining attempt timeout.
 async fn query_server(config: ServerConfig, timeout: Duration) -> Result<ServerStatus, String> {
+    query_server_with(
+        config,
+        timeout,
+        |address, srv_timeout| async move { lookup_srv_cached(&address, srv_timeout).await },
+        |target, remaining| async move {
+            query_status(
+                &target.connect_host,
+                target.connect_port,
+                &target.handshake_host,
+                target.handshake_port,
+                remaining,
+            )
+            .await
+            .map_err(|err| err.to_string())
+        },
+    )
+    .await
+}
+
+/// Testable core of [`query_server`] with injectable SRV lookup and SLP query.
+async fn query_server_with<S, SFut, Q, QFut>(
+    config: ServerConfig,
+    timeout: Duration,
+    srv_lookup: S,
+    status_query: Q,
+) -> Result<ServerStatus, String>
+where
+    S: FnOnce(String, Duration) -> SFut,
+    SFut: Future<Output = Option<(String, u16)>>,
+    Q: FnOnce(ResolvedTarget, Duration) -> QFut,
+    QFut: Future<Output = Result<ServerStatus, String>>,
+{
     let started = Instant::now();
-    let target = resolve_target_with_timeout(&config, timeout).await;
+    let srv_timeout = srv_timeout_budget(timeout);
+    let target = resolve_target_with(&config, srv_timeout, srv_lookup).await;
     let remaining = timeout.saturating_sub(started.elapsed());
     if remaining.is_zero() {
         return Err("connection timed out".to_string());
     }
-    query_status(
-        &target.connect_host,
-        target.connect_port,
-        &target.handshake_host,
-        target.handshake_port,
-        remaining,
-    )
-    .await
-    .map_err(|err| err.to_string())
+    status_query(target, remaining).await
 }
 
 struct PollerRuntime<Q> {
@@ -400,11 +439,24 @@ where
 /// `config.port` is `None`, else direct).
 #[allow(dead_code)] // Part of the public poller contract and tested directly.
 pub async fn resolve_target(config: &ServerConfig) -> ResolvedTarget {
-    resolve_target_with_timeout(config, Duration::from_secs(DEFAULT_TIMEOUT_SECS)).await
+    let srv_timeout = srv_timeout_budget(Duration::from_secs(DEFAULT_TIMEOUT_SECS));
+    resolve_target_with(config, srv_timeout, |address, timeout| async move {
+        lookup_srv_cached(&address, timeout).await
+    })
+    .await
 }
 
-/// Resolve the connection target with an explicit bound on any DNS SRV lookup.
-async fn resolve_target_with_timeout(config: &ServerConfig, timeout: Duration) -> ResolvedTarget {
+/// Resolve the connection target with an explicit bound on any DNS SRV lookup
+/// and an injectable SRV lookup function.
+async fn resolve_target_with<S, SFut>(
+    config: &ServerConfig,
+    srv_timeout: Duration,
+    srv_lookup: S,
+) -> ResolvedTarget
+where
+    S: FnOnce(String, Duration) -> SFut,
+    SFut: Future<Output = Option<(String, u16)>>,
+{
     if let Some(port) = config.port {
         return ResolvedTarget {
             connect_host: config.address.clone(),
@@ -423,7 +475,7 @@ async fn resolve_target_with_timeout(config: &ServerConfig, timeout: Duration) -
         };
     }
 
-    let (connect_host, connect_port) = lookup_srv_cached(&config.address, timeout)
+    let (connect_host, connect_port) = srv_lookup(config.address.clone(), srv_timeout)
         .await
         .unwrap_or_else(|| (config.address.clone(), DEFAULT_PORT));
 
@@ -489,7 +541,8 @@ fn select_srv_target(
 
 #[derive(Debug, Clone)]
 struct CachedSrv {
-    /// `Some((host, port))` when SRV resolved; `None` when definitively absent.
+    /// `Some((host, port))` when SRV resolved; `None` when absent or after a
+    /// recent transient lookup failure.
     target: Option<(String, u16)>,
     expires_at: Instant,
 }
@@ -507,7 +560,13 @@ impl SrvCache {
             .map(|entry| entry.target.clone())
     }
 
-    fn insert(&mut self, key: String, target: Option<(String, u16)>, now: Instant) {
+    fn insert_with_ttl(
+        &mut self,
+        key: String,
+        target: Option<(String, u16)>,
+        now: Instant,
+        ttl: Duration,
+    ) {
         if self.entries.len() >= SRV_CACHE_MAX_ENTRIES && !self.entries.contains_key(&key) {
             self.entries.retain(|_, entry| entry.expires_at > now);
             if self.entries.len() >= SRV_CACHE_MAX_ENTRIES {
@@ -518,10 +577,23 @@ impl SrvCache {
             key,
             CachedSrv {
                 target,
-                expires_at: now + SRV_CACHE_TTL,
+                expires_at: now + ttl,
             },
         );
     }
+
+    #[cfg(test)]
+    fn insert(&mut self, key: String, target: Option<(String, u16)>, now: Instant) {
+        self.insert_with_ttl(key, target, now, SRV_CACHE_TTL);
+    }
+}
+
+/// Classification of a DNS SRV query, separating definitive answers from
+/// transient resolver errors or timeouts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SrvLookupOutcome {
+    Definitive(Option<(String, u16)>),
+    TransientFailure,
 }
 
 fn srv_cache() -> &'static Mutex<SrvCache> {
@@ -554,7 +626,16 @@ fn get_resolver() -> Option<&'static TokioResolver> {
         .as_ref()
 }
 
-async fn lookup_srv_cached(address: &str, timeout: Duration) -> Option<(String, u16)> {
+async fn lookup_srv_in_cache<F, Fut>(
+    cache: &Mutex<SrvCache>,
+    address: &str,
+    timeout: Duration,
+    lookup_fn: F,
+) -> Option<(String, u16)>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = SrvLookupOutcome>,
+{
     let key = srv_cache_key(address);
     if key.is_empty() {
         return None;
@@ -562,43 +643,60 @@ async fn lookup_srv_cached(address: &str, timeout: Duration) -> Option<(String, 
 
     let now = Instant::now();
     {
-        let cache = srv_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = cache.get(&key, now) {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get(&key, now) {
             return cached;
         }
     }
 
-    let resolver = get_resolver()?;
-    let srv_domain = format!("_minecraft._tcp.{key}.");
-    let lookup_res = tokio::time::timeout(timeout, resolver.srv_lookup(srv_domain)).await;
-
-    match lookup_res {
-        Ok(Ok(lookup)) => {
-            let candidates: Vec<SrvCandidate> = lookup
-                .answers()
-                .iter()
-                .filter_map(|record| match &record.data {
-                    RData::SRV(srv) => Some(SrvCandidate {
-                        priority: srv.priority,
-                        weight: srv.weight,
-                        port: srv.port,
-                        target: srv.target.to_string(),
-                    }),
-                    _ => None,
-                })
-                .collect();
-            let chosen = select_srv_target(&candidates, |upper| rand::random_range(0..upper));
-            let mut cache = srv_cache().lock().unwrap_or_else(|e| e.into_inner());
-            cache.insert(key, chosen.clone(), Instant::now());
-            chosen
-        }
-        Ok(Err(err)) if err.is_no_records_found() => {
-            let mut cache = srv_cache().lock().unwrap_or_else(|e| e.into_inner());
-            cache.insert(key, None, Instant::now());
-            None
-        }
-        Ok(Err(_)) | Err(_) => None,
+    if timeout.is_zero() {
+        return None;
     }
+
+    let srv_domain = format!("_minecraft._tcp.{key}.");
+    let outcome = match tokio::time::timeout(timeout, lookup_fn(srv_domain)).await {
+        Ok(outcome) => outcome,
+        Err(_) => SrvLookupOutcome::TransientFailure,
+    };
+
+    let (target, ttl) = match outcome {
+        SrvLookupOutcome::Definitive(target) => (target, SRV_CACHE_TTL),
+        SrvLookupOutcome::TransientFailure => (None, SRV_FAILURE_CACHE_TTL),
+    };
+
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert_with_ttl(key, target.clone(), Instant::now(), ttl);
+    target
+}
+
+async fn lookup_srv_cached(address: &str, timeout: Duration) -> Option<(String, u16)> {
+    lookup_srv_in_cache(srv_cache(), address, timeout, |srv_domain| async move {
+        let Some(resolver) = get_resolver() else {
+            return SrvLookupOutcome::TransientFailure;
+        };
+        match resolver.srv_lookup(srv_domain).await {
+            Ok(lookup) => {
+                let candidates: Vec<SrvCandidate> = lookup
+                    .answers()
+                    .iter()
+                    .filter_map(|record| match &record.data {
+                        RData::SRV(srv) => Some(SrvCandidate {
+                            priority: srv.priority,
+                            weight: srv.weight,
+                            port: srv.port,
+                            target: srv.target.to_string(),
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+                let chosen = select_srv_target(&candidates, |upper| rand::random_range(0..upper));
+                SrvLookupOutcome::Definitive(chosen)
+            }
+            Err(err) if err.is_no_records_found() => SrvLookupOutcome::Definitive(None),
+            Err(_) => SrvLookupOutcome::TransientFailure,
+        }
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -749,6 +847,224 @@ mod tests {
             Some(Some(("node1.example.com".to_string(), 25566)))
         );
         assert_eq!(cache.get("play.example.com", t0 + SRV_CACHE_TTL), None);
+    }
+
+    #[test]
+    fn srv_timeout_budget_leaves_room_for_connection() {
+        assert_eq!(
+            srv_timeout_budget(Duration::from_secs(3)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(srv_timeout_budget(Duration::from_secs(10)), SRV_MAX_TIMEOUT);
+        assert_eq!(
+            srv_timeout_budget(Duration::from_millis(900)),
+            Duration::from_millis(300)
+        );
+        assert_eq!(srv_timeout_budget(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn srv_timeout_falls_back_to_default_port_and_caches_failure() {
+        let cache = Arc::new(Mutex::new(SrvCache::default()));
+        let srv_calls = Arc::new(AtomicUsize::new(0));
+        let query_calls = Arc::new(AtomicUsize::new(0));
+
+        let server = cfg("Survival", "play.example.com", None);
+        let attempt_timeout = Duration::from_millis(300);
+
+        // First attempt: SRV hangs past the attempt timeout, so SRV must be cut
+        // short at its sub-budget, fall back to play.example.com:25565, and
+        // still leave remaining budget for the SLP query.
+        let started = Instant::now();
+        let res = query_server_with(
+            server.clone(),
+            attempt_timeout,
+            {
+                let cache = Arc::clone(&cache);
+                let srv_calls = Arc::clone(&srv_calls);
+                move |addr, srv_timeout| async move {
+                    lookup_srv_in_cache(&cache, &addr, srv_timeout, move |_domain| async move {
+                        srv_calls.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<SrvLookupOutcome>().await
+                    })
+                    .await
+                }
+            },
+            {
+                let query_calls = Arc::clone(&query_calls);
+                move |target, remaining| async move {
+                    query_calls.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(target.connect_host, "play.example.com");
+                    assert_eq!(target.connect_port, DEFAULT_PORT);
+                    assert_eq!(target.handshake_host, "play.example.com");
+                    assert_eq!(target.handshake_port, DEFAULT_PORT);
+                    assert!(
+                        remaining >= Duration::from_millis(100),
+                        "expected remaining budget for SLP after SRV timeout, got {remaining:?}"
+                    );
+                    Ok(fake_status("play.example.com:25565"))
+                }
+            },
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "server should be reachable via fallback: {res:?}"
+        );
+        assert!(
+            started.elapsed() < attempt_timeout,
+            "SRV timeout should not consume the whole attempt timeout"
+        );
+        assert_eq!(srv_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(query_calls.load(Ordering::SeqCst), 1);
+
+        // Second attempt immediately after: the cached failure avoids hitting
+        // the hanging SRV resolver again.
+        let started_second = Instant::now();
+        let res_second = query_server_with(
+            server,
+            attempt_timeout,
+            {
+                let cache = Arc::clone(&cache);
+                let srv_calls = Arc::clone(&srv_calls);
+                move |addr, srv_timeout| async move {
+                    lookup_srv_in_cache(&cache, &addr, srv_timeout, move |_domain| async move {
+                        srv_calls.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<SrvLookupOutcome>().await
+                    })
+                    .await
+                }
+            },
+            move |target, _remaining| async move {
+                assert_eq!(target.connect_host, "play.example.com");
+                assert_eq!(target.connect_port, DEFAULT_PORT);
+                Ok(fake_status("play.example.com:25565"))
+            },
+        )
+        .await;
+        assert!(res_second.is_ok());
+        assert_eq!(
+            srv_calls.load(Ordering::SeqCst),
+            1,
+            "negative cache should prevent repeating a timed-out SRV lookup"
+        );
+        assert!(
+            started_second.elapsed() < Duration::from_millis(50),
+            "cached SRV failure should return promptly"
+        );
+    }
+
+    #[tokio::test]
+    async fn srv_transient_error_uses_short_negative_cache_ttl() {
+        let cache = Mutex::new(SrvCache::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let t0 = Instant::now();
+        let result =
+            lookup_srv_in_cache(&cache, "flaky.example.com", Duration::from_millis(100), {
+                let calls = Arc::clone(&calls);
+                move |_| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    SrvLookupOutcome::TransientFailure
+                }
+            })
+            .await;
+        assert_eq!(result, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        {
+            let guard = cache.lock().expect("lock");
+            // Cached immediately and still valid just before SRV_FAILURE_CACHE_TTL.
+            assert_eq!(
+                guard.get("flaky.example.com", t0 + Duration::from_secs(1)),
+                Some(None)
+            );
+            // Expired well before the full SRV_CACHE_TTL.
+            assert_eq!(
+                guard.get(
+                    "flaky.example.com",
+                    t0 + SRV_FAILURE_CACHE_TTL + Duration::from_secs(1)
+                ),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn poller_reports_online_when_srv_times_out() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let settings = PollerSettings {
+            interval: Duration::from_secs(60),
+            timeout: Duration::from_millis(300),
+            retries: 0,
+        };
+        let cache = Arc::new(Mutex::new(SrvCache::default()));
+        let srv_calls = Arc::new(AtomicUsize::new(0));
+
+        let handle = spawn_poller_with(
+            settings,
+            vec![(1, cfg("Healthy", "healthy.example.com", None))],
+            tx,
+            {
+                let cache = Arc::clone(&cache);
+                let srv_calls = Arc::clone(&srv_calls);
+                move |sc, timeout| {
+                    let cache = Arc::clone(&cache);
+                    let srv_calls = Arc::clone(&srv_calls);
+                    async move {
+                        query_server_with(
+                            sc,
+                            timeout,
+                            move |addr, srv_timeout| async move {
+                                lookup_srv_in_cache(
+                                    &cache,
+                                    &addr,
+                                    srv_timeout,
+                                    move |_| async move {
+                                        srv_calls.fetch_add(1, Ordering::SeqCst);
+                                        std::future::pending::<SrvLookupOutcome>().await
+                                    },
+                                )
+                                .await
+                            },
+                            |target, _remaining| async move {
+                                Ok(fake_status(&format!(
+                                    "{}:{}",
+                                    target.connect_host, target.connect_port
+                                )))
+                            },
+                        )
+                        .await
+                    }
+                }
+            },
+        );
+
+        assert!(matches!(rx.recv().await, Some(AppEvent::PollStarted(1))));
+        let first = match rx.recv().await {
+            Some(AppEvent::PollFinished(res)) => res,
+            other => panic!("unexpected event: {other:?}"),
+        };
+        assert!(
+            matches!(
+                first.state,
+                ServerState::Online(ref s) if s.resolved_endpoint == "healthy.example.com:25565"
+            ),
+            "expected Online fallback, got {:?}",
+            first.state
+        );
+        assert_eq!(srv_calls.load(Ordering::SeqCst), 1);
+
+        handle.refresh_all();
+        assert!(matches!(rx.recv().await, Some(AppEvent::PollStarted(1))));
+        let second = match rx.recv().await {
+            Some(AppEvent::PollFinished(res)) => res,
+            other => panic!("unexpected event: {other:?}"),
+        };
+        assert!(matches!(second.state, ServerState::Online(_)));
+        assert_eq!(srv_calls.load(Ordering::SeqCst), 1);
+
+        handle.shutdown().await;
     }
 
     #[tokio::test]
